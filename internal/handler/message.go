@@ -5,7 +5,9 @@ import (
 	"chat-app/internal/service"
 	"errors"
 	"net/http"
+	"path"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -13,8 +15,13 @@ import (
 type MessageRequest struct {
 	ReceiverID *uint  `json:"receiver_id"`
 	RoomID     *uint  `json:"room_id"`
-	Content    string `json:"content" binding:"required"`
+	Content    string `json:"content" binding:"required"` // 文本正文；图片/文件消息填上传接口返回的 URL
 	Type       string `json:"type" binding:"required,oneof=text image file"`
+
+	// 附件元信息：type=image/file 时由前端把上传接口返回的 name/size 一并带回，随消息落库，
+	// 这样接收方拿到历史消息也能看到原始文件名与大小（content 里只有随机文件名）
+	FileName string `json:"file_name"`
+	FileSize int64  `json:"file_size"`
 }
 
 type MessageHandler struct {
@@ -37,6 +44,22 @@ func (h *MessageHandler) SendMessage(c *gin.Context) {
 		return
 	}
 
+	// 图片/文件消息的 content 必须是上传接口返回的资源地址（相对路径或 http(s) URL），
+	// 拒绝 javascript:、data: 等协议，避免渲染时被当作可执行链接
+	if req.Type == "image" || req.Type == "file" {
+		if !isSafeAssetURL(req.Content) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"message": "附件地址无效，请通过 /api/upload 上传后再发送",
+			})
+			return
+		}
+		// 前端未回传文件名时兜底，保证接收方展示与下载有名字
+		if strings.TrimSpace(req.FileName) == "" {
+			req.FileName = path.Base(req.Content)
+		}
+	}
+
 	message := &model.Message{
 		SenderID:   userID,
 		ReceiverID: req.ReceiverID,
@@ -44,6 +67,8 @@ func (h *MessageHandler) SendMessage(c *gin.Context) {
 		Content:    req.Content,
 		Type:       req.Type,
 		Status:     "sent",
+		FileName:   req.FileName,
+		FileSize:   req.FileSize,
 	}
 
 	if err := h.messageService.SendMessage(message); err != nil {
@@ -152,4 +177,18 @@ func (h *MessageHandler) handleMessageError(c *gin.Context, err error) {
 		// 未知错误统一返回500，避免泄露内部细节
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "服务器内部错误"})
 	}
+}
+
+// isSafeAssetURL 校验附件地址是否安全：
+// 仅允许站内相对路径（形如 /uploads/...）或 http(s) 绝对地址，
+// 拒绝 javascript:/data:/vbscript: 等可能在渲染时被当作可执行内容的协议。
+func isSafeAssetURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.HasPrefix(raw, "//") {
+		return false
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return true
+	}
+	return strings.HasPrefix(raw, "/")
 }

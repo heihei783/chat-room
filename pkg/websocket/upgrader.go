@@ -2,19 +2,55 @@ package websocket
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 var Upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-	CheckOrigin: func(r *http.Request) bool {
-		// 生产环境应该验证Origin
-		return true
-	},
+	ReadBufferSize:   1024,
+	WriteBufferSize:  1024,
+	CheckOrigin:      BuildOriginChecker(nil),
 	HandshakeTimeout: 10 * time.Second,
+}
+
+// BuildOriginChecker 构建 WebSocket Origin 校验函数：
+// - 若配置了 allowedOrigins，仅允许白名单内的 Origin（支持 "*" 通配）
+// - 若未配置白名单，仅允许无 Origin（非浏览器客户端）或与请求 Host 同源的 Origin
+func BuildOriginChecker(allowedOrigins []string) func(*http.Request) bool {
+	normalized := make(map[string]struct{}, len(allowedOrigins))
+	allowAll := false
+	for _, o := range allowedOrigins {
+		trimmed := strings.TrimRight(strings.TrimSpace(o), "/")
+		if trimmed == "*" {
+			allowAll = true
+			break
+		}
+		if trimmed != "" {
+			normalized[strings.ToLower(trimmed)] = struct{}{}
+		}
+	}
+
+	return func(r *http.Request) bool {
+		if allowAll {
+			return true
+		}
+		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+		if origin == "" {
+			return true
+		}
+		if len(normalized) > 0 {
+			_, ok := normalized[strings.ToLower(origin)]
+			return ok
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
+	}
 }
 
 // Configure 根据配置设置WebSocket连接参数（由main在启动时调用）

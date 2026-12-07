@@ -82,7 +82,7 @@ export const ChatView = {
     const messageList = createMessageList();
     $el('#message-area', container).appendChild(messageList.el);
 
-    const messageInput = createMessageInput({ onSendText: sendText, onSendImage: sendImage });
+    const messageInput = createMessageInput({ onSendText: sendText, onSendImage: sendImage, onSendFile: sendFile });
     $el('#input-area', container).appendChild(messageInput.el);
 
     const memberPanel = createMemberPanel({
@@ -173,17 +173,50 @@ export const ChatView = {
       }
     }
 
-    async function sendImage(url) {
+    /**
+     * 发送图片消息：meta 由 MessageInput 上传后传入（{url,path,name,size}；兼容旧的纯 URL 字符串）。
+     * 写入消息的 content 使用相对路径（meta.path），避免把部署域名落库。
+     */
+    async function sendImage(meta) {
+      const isMeta = meta && typeof meta === 'object';
+      const content = isMeta ? meta.path || meta.url : meta;
+      if (!content) return;
       const { activeRoom, activeUser } = getState();
       if (!activeRoom && !activeUser) return toast.show('请先选择会话', 'warning');
+      const target = activeRoom ? { roomId: activeRoom.id } : { receiverId: activeUser.id };
       try {
-        if (activeRoom) {
-          await messageService.sendMessage({ roomId: activeRoom.id, content: url, type: 'image' });
-        } else {
-          await messageService.sendMessage({ receiverId: activeUser.id, content: url, type: 'image' });
-        }
+        await messageService.sendMessage({
+          ...target,
+          content,
+          type: 'image',
+          fileName: isMeta ? meta.name : undefined,
+          fileSize: isMeta ? meta.size : undefined,
+        });
       } catch (err) {
         toast.show(err.message || '图片发送失败', 'error');
+      }
+    }
+
+    /**
+     * 发送文件消息：上传已完成，这里只负责把相对路径与原始文件名/大小随消息提交，
+     * 接收方（私聊对方或房间成员）即可在消息气泡里点击下载。
+     */
+    async function sendFile(meta) {
+      if (!meta || !(meta.path || meta.url)) return;
+      const { activeRoom, activeUser } = getState();
+      if (!activeRoom && !activeUser) return toast.show('请先选择会话', 'warning');
+      const target = activeRoom ? { roomId: activeRoom.id } : { receiverId: activeUser.id };
+      try {
+        await messageService.sendMessage({
+          ...target,
+          content: meta.path || meta.url,
+          type: 'file',
+          fileName: meta.name,
+          fileSize: meta.size,
+        });
+        toast.show('文件已发送', 'success');
+      } catch (err) {
+        toast.show(err.message || '文件发送失败', 'error');
       }
     }
 

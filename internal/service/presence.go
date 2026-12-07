@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -17,8 +16,11 @@ import (
 // statusCacheTTL 在线状态在Redis中的缓存有效期，过期后自动清除
 const statusCacheTTL = 5 * time.Minute
 
+// onlineUsersZSetKey Redis ZSet 键：member 为 userID，score 为最后活跃 Unix 秒时间戳
+const onlineUsersZSetKey = "presence:online:users"
+
 // PresenceService 在线状态业务逻辑层接口
-// 状态以Redis缓存为准（实时、自动过期），数据库status字段作为持久化兜底
+// 状态以Redis缓存为准（ZSet + 状态键自动过期），数据库status字段作为持久化兜底
 type PresenceService interface {
 	// SetOnline 将用户标记为在线（登录/建立连接时调用）
 	SetOnline(userID uint) error
@@ -29,10 +31,13 @@ type PresenceService interface {
 	// SetAway 将用户标记为离开状态（away）
 	SetAway(userID uint) error
 
+	// RefreshOnline 心跳续期：仅刷新Redis状态TTL与ZSet活跃时间戳，不写库不广播
+	RefreshOnline(userID uint) error
+
 	// GetStatus 获取用户当前状态（online/offline/away），优先读Redis缓存，未命中回退数据库
 	GetStatus(userID uint) (string, error)
 
-	// GetOnlineUsers 获取所有在线用户ID列表（扫描Redis状态缓存键）
+	// GetOnlineUsers 获取所有在线用户ID列表（基于Redis ZSet并自动剔除超时成员）
 	GetOnlineUsers() ([]uint, error)
 
 	// UpdateLastSeen 更新用户的最后活跃时间（数据库）
@@ -70,7 +75,21 @@ func (s *PresenceServiceImpl) SetAway(userID uint) error {
 	return s.setStatus(userID, "away")
 }
 
-// setStatus 统一的状态更新流程：写数据库 → 写/删Redis缓存 → 广播状态变更
+// RefreshOnline 心跳续期：仅刷新 Redis 状态键 TTL 与在线 ZSet 时间戳
+func (s *PresenceServiceImpl) RefreshOnline(userID uint) error {
+	ctx := context.Background()
+	now := float64(time.Now().Unix())
+	pipe := s.redis.Pipeline()
+	pipe.Set(ctx, statusKey(userID), "online", statusCacheTTL)
+	pipe.ZAdd(ctx, onlineUsersZSetKey, &redis.Z{
+		Score:  now,
+		Member: strconv.FormatUint(uint64(userID), 10),
+	})
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// setStatus 统一的状态更新流程：写数据库 → 写/删Redis缓存与ZSet → 广播状态变更
 func (s *PresenceServiceImpl) setStatus(userID uint, status string) error {
 	// 1. 查询用户并更新数据库中的状态与最后活跃时间
 	user, err := s.userRepo.FindByID(userID)
@@ -84,16 +103,22 @@ func (s *PresenceServiceImpl) setStatus(userID uint, status string) error {
 		return err
 	}
 
-	// 2. 更新Redis缓存：非在线状态删除缓存键（由数据库兜底），在线状态写入并带TTL自动过期
+	// 2. 更新Redis缓存与在线用户ZSet
 	ctx := context.Background()
+	member := strconv.FormatUint(uint64(userID), 10)
+	pipe := s.redis.Pipeline()
 	if status == "offline" {
-		if err := s.redis.Del(ctx, statusKey(userID)).Err(); err != nil {
-			return err
-		}
+		pipe.Del(ctx, statusKey(userID))
+		pipe.ZRem(ctx, onlineUsersZSetKey, member)
 	} else {
-		if err := s.redis.Set(ctx, statusKey(userID), status, statusCacheTTL).Err(); err != nil {
-			return err
-		}
+		pipe.Set(ctx, statusKey(userID), status, statusCacheTTL)
+		pipe.ZAdd(ctx, onlineUsersZSetKey, &redis.Z{
+			Score:  float64(now.Unix()),
+			Member: member,
+		})
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
 	}
 
 	// 3. 通过WebSocket广播状态变更（全量广播，客户端按user_id过滤）
@@ -104,7 +129,6 @@ func (s *PresenceServiceImpl) setStatus(userID uint, status string) error {
 
 // GetStatus 获取用户当前状态，优先读Redis缓存，未命中时回退数据库
 func (s *PresenceServiceImpl) GetStatus(userID uint) (string, error) {
-	// 1. 优先读取Redis缓存（命中即返回，性能最优）
 	ctx := context.Background()
 	status, err := s.redis.Get(ctx, statusKey(userID)).Result()
 	if err == nil {
@@ -114,7 +138,6 @@ func (s *PresenceServiceImpl) GetStatus(userID uint) (string, error) {
 		return "", err
 	}
 
-	// 2. 缓存未命中：回退查询数据库
 	user, err := s.userRepo.FindByID(userID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
@@ -125,23 +148,26 @@ func (s *PresenceServiceImpl) GetStatus(userID uint) (string, error) {
 	return user.Status, nil
 }
 
-// GetOnlineUsers 获取所有在线用户ID列表：扫描Redis中的状态缓存键
+// GetOnlineUsers 获取所有在线用户ID列表：清理ZSet超时成员后按区间返回，避免全库SCAN
 func (s *PresenceServiceImpl) GetOnlineUsers() ([]uint, error) {
 	ctx := context.Background()
-	iter := s.redis.Scan(ctx, 0, "user:status:*", 100).Iterator()
+	expiredBefore := strconv.FormatInt(time.Now().Add(-statusCacheTTL).Unix(), 10)
+	if err := s.redis.ZRemRangeByScore(ctx, onlineUsersZSetKey, "-inf", expiredBefore).Err(); err != nil {
+		return nil, err
+	}
 
-	ids := make([]uint, 0)
-	for iter.Next(ctx) {
-		// 键格式为 user:status:<userID>，解析出用户ID，跳过无法解析的键
-		idStr := strings.TrimPrefix(iter.Val(), "user:status:")
-		id, err := strconv.ParseUint(idStr, 10, 32)
+	members, err := s.redis.ZRange(ctx, onlineUsersZSetKey, 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]uint, 0, len(members))
+	for _, m := range members {
+		id, err := strconv.ParseUint(m, 10, 32)
 		if err != nil {
 			continue
 		}
 		ids = append(ids, uint(id))
-	}
-	if err := iter.Err(); err != nil {
-		return nil, err
 	}
 	return ids, nil
 }
@@ -156,7 +182,7 @@ func statusKey(userID uint) string {
 	return fmt.Sprintf("user:status:%d", userID)
 }
 
-// broadcastStatusChange 通过WebSocket广播用户状态变更（全量广播，客户端自行按user_id过滤）
+// broadcastStatusChange 通过WebSocket广播用户状态变更（支持跨实例Pub/Sub或单机全量广播）
 func (s *PresenceServiceImpl) broadcastStatusChange(userID uint, status string) {
 	if s.hub == nil {
 		return
@@ -172,9 +198,5 @@ func (s *PresenceServiceImpl) broadcastStatusChange(userID uint, status string) 
 		return
 	}
 
-	select {
-	case s.hub.Broadcast <- message:
-	default:
-		// 广播通道繁忙时丢弃本次通知，避免阻塞调用方
-	}
+	s.hub.BroadcastAll(message)
 }

@@ -10,15 +10,21 @@ import { toast } from '../components/Toast.js';
 export const messageService = {
   /**
    * 发送消息（REST）：私聊传 { receiverId }，群聊传 { roomId }。
+   * 附件消息（type=image/file）需把上传接口返回的 name/size 一并带上，
+   * 后端落库后接收方从历史消息里也能看到原始文件名与大小。
    * @returns {Promise<object>} 后端保存的消息对象
    */
-  async sendMessage({ receiverId, roomId, content, type = 'text' }) {
-    const res = await messageApi.sendMessage({
+  async sendMessage({ receiverId, roomId, content, type = 'text', fileName, fileSize }) {
+    const payload = {
       receiver_id: receiverId,
       room_id: roomId,
       content,
       type,
-    });
+    };
+    if (fileName) payload.file_name = fileName;
+    if (typeof fileSize === 'number' && fileSize >= 0) payload.file_size = fileSize;
+
+    const res = await messageApi.sendMessage(payload);
     // 发送者自己的消息即时上屏（服务端也会向其他客户端推送）
     this.appendLocalMessage(res.data);
     return res.data;
@@ -71,10 +77,13 @@ export const messageService = {
    * 处理 WebSocket 实时消息：
    *   - 属于当前会话 → 追加到列表
    *   - 其他会话 → 未读数+1，并转一条站内通知
+   * 注意：WS 帧的消息类型字段名是 msg_type，这里统一成 type，REST 历史与实时帧共用同一套渲染逻辑。
    */
-  handleRealtimeMessage(msg) {
+  handleRealtimeMessage(raw) {
     const { user, activeRoom, activeUser, messages } = getState();
     if (!user) return;
+
+    const msg = { ...raw, type: raw.type || raw.msg_type || 'text' };
 
     const isGroup = !!msg.room_id;
     const isCurrentGroup = isGroup && activeRoom && activeRoom.id === msg.room_id;
@@ -94,7 +103,8 @@ export const messageService = {
       setState({ unreadMessages: getState().unreadMessages + 1 });
       notificationService.emitNotification({
         title: isGroup ? '群聊新消息' : '新私聊消息',
-        content: msg.content,
+        // 附件消息的 content 是 URL，通知里展示友好文案
+        content: msg.type === 'image' ? '[图片]' : msg.type === 'file' ? `[文件] ${msg.file_name || ''}`.trim() : msg.content,
       });
     }
   },

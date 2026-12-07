@@ -1,0 +1,49 @@
+server:
+  port: 8080
+  mode: release   # debug / release
+  host: 0.0.0.0
+
+websocket:
+  read_buffer_size: 1024
+  write_buffer_size: 1024
+  handshake_timeout: 10s
+  ping_period: 54s
+  pong_wait: 60s
+  max_message_size: 4096
+  # 允许建立 WebSocket 连接的 Origin 白名单；留空则仅允许同源或本机调试地址
+  allowed_origins: []
+
+database:
+  driver: mysql
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: your_mysql_password
+  dbname: chat_db
+  charset: utf8mb4
+
+redis:
+  host: 127.0.0.1
+  port: 6379
+  password: ""
+  db: 0
+
+jwt:
+  # 请在生产环境中通过环境变量 JWT_SECRET 或本配置替换为高强度随机密钥
+  secret: change_me_to_a_random_32_char_secret
+  expire: 24h
+
+# SMTP 邮件服务器配置（用于发送注册/重置密码验证码）
+email:
+  host: smtp.163.com
+  port: 465                # 465=SSL，587=STARTTLS
+  username: "your_email@163.com"
+  password: "your_smtp_auth_code"
+  from: "your_email@163.com"
+  ssl: true
+
+# 文件上传配置（头像、消息附件等）
+upload:
+  dir: ./uploads
+  url_prefix: /uploads
+  max_size: 10485760      # 单文件大小上限（字节），10MB

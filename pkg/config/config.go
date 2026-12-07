@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/viper"
@@ -30,6 +32,7 @@ type WebSocketConfig struct {
 	PingPeriod       time.Duration `mapstructure:"ping_period"`
 	PongWait         time.Duration `mapstructure:"pong_wait"`
 	MaxMessageSize   int64         `mapstructure:"max_message_size"`
+	AllowedOrigins   []string      `mapstructure:"allowed_origins"`
 }
 
 type DatabaseConfig struct {
@@ -74,32 +77,55 @@ type UploadConfig struct {
 var AppConfig *Config
 
 func LoadConfig(configPath string) (*Config, error) {
-	viper.SetConfigName("config")
-	viper.SetConfigType("yaml")
-	viper.AddConfigPath(configPath)
-	viper.AddConfigPath(".")
-	viper.AddConfigPath("./config")
+	v := viper.New()
+	v.SetConfigName("config")
+	v.SetConfigType("yaml")
+	if configPath != "" {
+		v.AddConfigPath(configPath)
+	}
+	v.AddConfigPath(".")
+	v.AddConfigPath("./config")
 
-	setDefaults()
+	setDefaults(v)
 
-	if err := viper.ReadInConfig(); err != nil {
-		return nil, fmt.Errorf("读取配置文件失败：%w", err)
+	// 支持通过环境变量覆盖嵌套配置（如 DATABASE_HOST / JWT_SECRET / REDIS_HOST）
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+
+	if err := v.ReadInConfig(); err != nil {
+		var notFound viper.ConfigFileNotFoundError
+		if !errors.As(err, &notFound) {
+			return nil, fmt.Errorf("读取配置文件失败：%w", err)
+		}
 	}
 
-	viper.AutomaticEnv()
-
-	config := &Config{}
-	if err := viper.Unmarshal(config); err != nil {
+	cfg := &Config{}
+	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败：%w", err)
 	}
 
-	AppConfig = config
-	return config, nil
+	AppConfig = cfg
+	return cfg, nil
 }
 
-func setDefaults() {
-	viper.SetDefault("server.port", "8080")
-	viper.SetDefault("server.mode", "debug")
-	viper.SetDefault("database.max_idle_conns", "10")
-	viper.SetDefault("database.max_open_conns", "100")
+func setDefaults(v *viper.Viper) {
+	v.SetDefault("server.port", "8080")
+	v.SetDefault("server.mode", "debug")
+	v.SetDefault("server.host", "0.0.0.0")
+	v.SetDefault("websocket.read_buffer_size", 1024)
+	v.SetDefault("websocket.write_buffer_size", 1024)
+	v.SetDefault("websocket.handshake_timeout", "10s")
+	v.SetDefault("websocket.ping_period", "54s")
+	v.SetDefault("websocket.pong_wait", "60s")
+	v.SetDefault("websocket.max_message_size", 4096)
+	v.SetDefault("database.driver", "mysql")
+	v.SetDefault("database.host", "127.0.0.1")
+	v.SetDefault("database.port", "3306")
+	v.SetDefault("database.charset", "utf8mb4")
+	v.SetDefault("redis.host", "127.0.0.1")
+	v.SetDefault("redis.port", "6379")
+	v.SetDefault("jwt.expire", "24h")
+	v.SetDefault("upload.dir", "./uploads")
+	v.SetDefault("upload.url_prefix", "/uploads")
+	v.SetDefault("upload.max_size", int64(10485760))
 }

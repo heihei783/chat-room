@@ -3,14 +3,17 @@ package handler
 import (
 	"chat-app/internal/service"
 	"chat-app/pkg/websocket"
+	"context"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 var hub *websocket.Hub
+var clientSeq atomic.Uint64
 
 // notificationService 通知服务（由main注入），用于WebSocket连接建立时推送离线通知
 var notificationService service.NotificationService
@@ -18,10 +21,10 @@ var notificationService service.NotificationService
 // presenceService 在线状态服务（由main注入），用于WebSocket连接建立时标记用户在线
 var presenceService service.PresenceService
 
-// InitHub 初始化全局WebSocket Hub（由main调用，保证连接管理与在线状态判断共享同一实例）
-func InitHub(h *websocket.Hub) {
+// InitHub 初始化全局WebSocket Hub并启动事件循环（支持优雅关机信号退出）
+func InitHub(ctx context.Context, h *websocket.Hub) {
 	hub = h
-	go hub.Run()
+	go hub.Run(ctx)
 }
 
 // InitNotificationService 注入通知服务（由main调用，用于连接建立时推送离线消息通知）
@@ -82,5 +85,6 @@ func HandleWebSocket(c *gin.Context) {
 }
 
 func generateClientID() string {
-	return fmt.Sprintf("client_%d", time.Now().UnixNano())
+	seq := clientSeq.Add(1)
+	return fmt.Sprintf("client_%d_%d", time.Now().UnixNano(), seq)
 }

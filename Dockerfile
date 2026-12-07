@@ -21,8 +21,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 # 复制全部源码并编译
+# -p 2：限制 Go 并发编译的包数量。本机（1.8G 内存）曾经在默认并行度下把内存打满，
+#       触发内核 OOM 误杀同机 mysqld；限流后峰值内存明显下降，编译稍慢但更安全。
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/chat-app ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -p 2 -trimpath -ldflags="-s -w" -o /out/chat-app ./cmd/server
 
 # ---------- 运行阶段 ----------
 FROM alpine:3.20
@@ -38,8 +40,8 @@ WORKDIR /app
 # 后端二进制
 COPY --from=builder /out/chat-app .
 
-# 配置文件（config 固定名，viper 从 ./config 读取；server.host 已为 0.0.0.0）
-COPY config/config.yaml ./config/config.yaml
+# 复制配置模板（真实配置请通过 -v 挂载 config.yaml 或环境变量注入，避免凭据打入镜像）
+COPY config/config.example.yaml ./config/config.example.yaml
 
 # 前端静态资源（登录/注册/聊天页面）
 COPY web ./web

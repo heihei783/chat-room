@@ -1,16 +1,49 @@
-# chat-app — Go 聊天应用（学习项目）
+# chat-app — Go 实时即时通信系统
 
-一个**功能完整的 WebSocket 聊天应用**，从零实现了用户认证、群聊/私聊、实时消息推送、在线状态、站内通知、文件上传等完整闭环。**本项目定位为 Go 语言学习项目**，代码刻意保持分层清晰、注释完整，适合初学者通读。
+一个基于 **Go (Gin + GORM + Redis + Gorilla WebSocket)** 构建的生产级实时聊天系统，支持私聊 / 群聊、文件/图片收发、邮箱验证码认证、实时在线状态、离线通知推送、分布式限流、跨实例 Pub/Sub 消息总线与 Prometheus 可观测性监控。
+
+## 架构设计
+
+```mermaid
+flowchart LR
+    Client["Web / WS Client"] -->|HTTP / WS| Nginx["Nginx Reverse Proxy"]
+    Nginx -->|/api/* & /ws| App1["chat-app 实例 A"]
+    Nginx -->|/api/* & /ws| App2["chat-app 实例 B"]
+    App1 <-->|Pub/Sub 跨实例广播 & ZSet 在线状态 & 限流| Redis[(Redis)]
+    App2 <-->|Pub/Sub 跨实例广播 & ZSet 在线状态 & 限流| Redis
+    App1 -->|GORM 持久化| MySQL[(MySQL)]
+    App2 -->|GORM 持久化| MySQL
+    Prometheus["Prometheus"] -->|GET /metrics| App1
+```
+
+## 核心工程与技术亮点
+
+1. **高并发 WebSocket 连接管理与安全防护**（[pkg/websocket/client.go](pkg/websocket/client.go)、[pkg/websocket/upgrader.go](pkg/websocket/upgrader.go)）
+   - 基于 `Hub / Client` 模型管理连接，读写分离（`ReadPump` / `WritePump`）配合 Ping/Pong 心跳保活与批量帧合并写出。
+   - **线程安全关闭与慢客户端剔除**：通过 `safeSend` + 幂等 `closeSend` 避免高并发场景下 `send on closed channel` panic；发送队列满时将慢客户端收集后在锁外异步注销，避免死锁或阻塞广播。
+   - **订阅鉴权 & Origin 校验**：WebSocket `join` 房间订阅强制校验房间成员身份（`CanJoinRoom`），防止越权窃听；支持按白名单或同源策略校验 `Origin`。
+2. **支持多实例水平扩展（Redis Pub/Sub）**（[pkg/websocket/pubsub.go](pkg/websocket/pubsub.go)）
+   - 通过 Redis Pub/Sub（`chat:ws:broadcast`）将私聊、群聊、状态变更信封分发至各实例本地 Hub；Redis 不可用时自动退化为单机内存广播。
+3. **在线状态（Presence）ZSet + 心跳自动续期**（[internal/service/presence.go](internal/service/presence.go)）
+   - 使用 Redis `ZSet`（`presence:online:users`，score 为活跃时间戳）替代 `SCAN` 全库扫键，实现 `O(log N)` 在线用户查询与过期清理；WebSocket 心跳自动续期缓存 TTL。
+   - 多端登录场景下仅在用户**最后一个连接断开**时触发离线状态更新与广播。
+4. **生产级服务治理与可观测性**（[pkg/middleware/](pkg/middleware/)、[pkg/metrics/metrics.go](pkg/metrics/metrics.go)、[cmd/server/main.go](cmd/server/main.go)）
+   - **分布式滑动窗口限流**：基于 Redis Lua 脚本实现原子滑动窗口限流（验证码、登录、发消息），Redis 异常时 Fail-Open 降级放行。
+   - **结构化日志与链路追踪**：基于 Go 标准库 `log/slog` 输出 JSON 日志，配合 `X-Request-ID` 中间件与统一 panic `Recovery`。
+   - **健康探针与 Prometheus 监控**：提供 `/health`（Liveness）、`/health/ready`（MySQL + Redis 真实探活）及 `/metrics`（暴露 `chat_ws_connections_active`、`chat_ws_slow_clients_total`、`chat_http_requests_total`、`chat_http_request_duration_seconds`）。
+   - **优雅关机（Graceful Shutdown）**：捕获 `SIGINT` / `SIGTERM`，5 秒超时安全排空 HTTP 请求、关闭 Hub 连接并释放 DB/Redis 资源。
+5. **配置安全与 CI/CD**
+   - 敏感配置与代码库剥离，提供 [config/config.example.yaml](config/config.example.yaml) 与环境变量覆盖（`viper.AutomaticEnv` + `_` 映射）。
+   - 配置 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)），自动执行 `go vet`、`go test -race` 与 Docker 镜像构建验证。
 
 ## 功能特性
 
 - 🔐 邮箱验证码注册 / 登录 / 忘记密码重置（验证码存 Redis，5 次错误自动作废）
 - 💬 群聊 + 私聊，文本 / 图片 / 文件消息
-- ⚡ WebSocket 实时推送（心跳保活、断线重连、join/leave 房间订阅）
-- 🟢 在线状态（Redis 实时状态 + 上线/离线广播）
+- ⚡ WebSocket 实时推送（心跳保活、断线重连、成员鉴权 `join/leave`）
+- 🟢 在线状态（Redis ZSet 实时状态 + 心跳续期 + 上线/离线广播）
 - 🔔 站内通知（离线消息上线推送、通知已读）
-- 👤 用户资料（昵称 / 头像，头像上传）
-- 📁 文件上传（扩展名白名单、按日期分目录、10MB 上限）
+- 📁 安全文件上传与鉴权下载（扩展名白名单、按日期分目录、`nosniff` 防护、原文件名还原）
 - 🌐 原生 ES Modules 前端（零依赖，同源部署免跨域）
 
 ## 技术栈
@@ -19,82 +52,78 @@
 |---|---|---|
 | Web 框架 | [Gin](https://github.com/gin-gonic/gin) | HTTP 路由 / 中间件 / 参数绑定 |
 | ORM | [GORM](https://gorm.io) + MySQL | 数据模型与 CRUD |
-| 缓存 | [go-redis/v8](https://github.com/go-redis/redis) | 验证码、在线状态 |
+| 缓存 / 总线 | [go-redis/v8](https://github.com/go-redis/redis) | 验证码、ZSet 在线状态、Lua 限流、Pub/Sub |
 | 认证 | [golang-jwt/v5](https://github.com/golang-jwt/jwt) | 登录态签发与校验 |
 | 实时通信 | [gorilla/websocket](https://github.com/gorilla/websocket) | WebSocket 协议 |
-| 配置 | [viper](https://github.com/spf13/viper) | YAML 配置加载 |
-| 密码加密 | [golang.org/x/crypto/bcrypt](https://pkg.go.dev/golang.org/x/crypto/bcrypt) | 密码哈希存储 |
+| 可观测性 | `log/slog` + [Prometheus](https://github.com/prometheus/client_golang) | JSON 结构化日志、指标监控 |
+| 配置 | [viper](https://github.com/spf13/viper) | YAML + 环境变量配置 |
 
 ## 快速开始
 
 ### 前置要求
 
 - Go 1.26+
-- MySQL 5.7+（需支持 utf8mb4）
+- MySQL 5.7+（需支持 `utf8mb4`）
 - Redis 6+
 
-### 步骤
+### 本地启动
 
 ```bash
-# 1. 克隆 / 下载项目后进入目录
-cd chat-app
+# 1. 复制配置模板并填写 MySQL、Redis、JWT Secret、SMTP 信息
+cp config/config.example.yaml config/config.yaml
 
-# 2. 复制配置并填写（数据库、Redis、SMTP、JWT 密钥）
-#    所有配置都在 config/config.yaml，每项都有注释说明
-vim config/config.yaml
-
-# 3. 建库（数据库名与 config.yaml 的 dbname 一致，首次启动会自动建表）
+# 2. 建库（首次启动会自动建表）
 mysql -u root -p -e "CREATE DATABASE chat_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
 
-# 4. 启动
+# 3. 启动服务
 go run ./cmd/server
 ```
 
-启动成功输出 `聊天服务器启动在 ws://localhost:8080`，浏览器访问 <http://localhost:8080> 即可使用（前端已由后端静态托管，无需单独启动前端）。
+浏览器访问 <http://localhost:8080> 即可使用（前端由后端同源托管）。也支持通过环境变量覆盖配置，例如 `DATABASE_PASSWORD=xxx JWT_SECRET=xxx go run ./cmd/server`。
 
-> 注册流程需要邮箱验证码——请在 `config.yaml` 的 `email` 段填入你的 SMTP 邮箱（QQ/163 邮箱需使用**授权码**，不是登录密码）。
+## 测试与压测
 
-## 目录结构（重点：分层架构）
+### 单元测试与竞态检测
+
+```bash
+go vet ./...
+go test -race -v ./...
+```
+
+### WebSocket 并发压测工具
+
+内置压测工具 [cmd/bench/main.go](cmd/bench/main.go)，可模拟多并发客户端长连接建连与 Ping/Pong 心跳压测：
+
+```bash
+go run ./cmd/bench -addr=127.0.0.1:8080 -secret=<你的JWT_SECRET> -clients=500 -duration=15s
+```
+
+## 目录结构
 
 ```
 chat-app/
-├── cmd/server/main.go          # 入口：装配依赖、注册路由、启动服务
-├── config/config.yaml          # 全部配置（数据库/Redis/JWT/邮件/上传）
-├── internal/                   # 业务代码（对外不可导入，Go 约定）
-│   ├── model/                  # 数据模型（User/Room/Message/...，即数据库表）
-│   ├── repository/             # 数据访问层：只做 SQL/Redis 读写，不写业务逻辑
-│   ├── service/                # 业务逻辑层：校验、组合、规则（如验证码校验、成员权限）
-│   ├── handler/                # HTTP 层：参数解析、调用 service、返回 JSON
-├── pkg/                        # 可复用基础能力（对外可导入）
-│   ├── auth/                   # JWT 签发与认证中间件
-│   ├── websocket/              # WS 连接管理（Hub/Client）、消息协议
+├── cmd/
+│   ├── server/main.go          # 入口：依赖装配、中间件、路由、优雅关机
+│   └── bench/main.go           # WebSocket 并发连接与 RTT 压测工具
+├── config/
+│   └── config.example.yaml     # 配置模板（敏感信息通过 config.yaml 或环境变量注入）
+├── internal/
+│   ├── model/                  # 数据模型（User / Room / Message / Notification / Session）
+│   ├── repository/             # 数据访问层（MySQL / Redis）
+│   ├── service/                # 业务逻辑层（认证、房间、消息、ZSet 在线状态、通知）
+│   └── handler/                # HTTP & WebSocket 接入层
+├── pkg/
+│   ├── auth/                   # JWT 签发与鉴权中间件
+│   ├── config/                 # Viper 配置加载（支持环境变量）
 │   ├── email/                  # SMTP 邮件发送
-│   ├── config/                 # 配置加载（viper）
-│   └── upload/                 # 文件上传服务抽象（本地实现）
-├── web/                        # 前端工程（原生 ES Modules，零依赖）
-└── test_api.sh                 # 接口测试脚本（仅需 curl）
+│   ├── metrics/                # Prometheus 指标收集与 /metrics 端点
+│   ├── middleware/             # Request-ID、slog 结构化日志、Recovery、Redis 滑动窗口限流
+│   ├── upload/                 # 文件上传抽象与安全托管
+│   └── websocket/              # Hub/Client 并发模型、Origin 校验、Redis Pub/Sub
+├── deploy/nginx.conf           # Nginx 反向代理（含 WS Upgrade 配置）
+├── .github/workflows/ci.yml    # GitHub Actions CI（vet / test -race / docker build）
+└── web/                        # 原生 ES Modules 前端
 ```
-
-### 为什么这样分层？（学习重点）
-
-依赖方向**单向流动**：`handler → service → repository → model`
-
-```
-HTTP 请求 → handler（参数解析）
-                ↓
-           service（业务规则：验证码对不对？是不是房间成员？）
-                ↓
-           repository（SQL/Redis 读写）
-                ↓
-           model（数据表结构）
-```
-
-- **handler** 只做"翻译"：把 HTTP 参数变成 Go 结构体，把业务错误变成 HTTP 状态码
-- **service** 只做"决策"：业务规则全部在这层（比如"群聊消息必须校验发送者是房间成员"）
-- **repository** 只做"存取"：一行业务逻辑都不写，可替换数据库实现
-- **model** 只是"结构"：对应数据库表，字段带 json 标签
-
-这样改任何一层都不影响其他层——比如把 MySQL 换成 PostgreSQL，只动 repository 和 config。
 
 ## 接口文档
 
@@ -108,155 +137,51 @@ HTTP 请求 → handler（参数解析）
 |---|---|
 | 200 | 成功 |
 | 400 | 参数错误 / 验证码错误 / 文件超限 |
-| 401 | 未登录或密码错误（token 失效） |
+| 401 | 未登录或 token 失效 |
 | 403 | 不是房间成员，无权操作 |
 | 404 | 用户 / 房间 / 消息不存在 |
 | 409 | 邮箱已注册 / 已是房间成员 |
+| 429 | 请求过于频繁（触发限流） |
+| 503 | 就绪探针依赖不可用（`/health/ready`） |
 
-分页接口的 `data` 统一为：`{ "items": [...], "total": 100, "page": 1, "page_size": 20 }`
+### 公共与监控端点
 
-### 认证模块（无需登录）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 存活探针（Liveness） |
+| GET | `/health/ready` | 就绪探针（探测 MySQL & Redis 连通性） |
+| GET | `/metrics` | Prometheus 指标 |
+| GET | `/ws?token=<jwt>` | WebSocket 实时通信端点 |
+
+### 认证与用户模块
 
 | 方法 | 路径 | 参数 | 说明 |
 |---|---|---|---|
-| GET | `/health` | - | 健康检查 |
-| POST | `/api/auth/email-code` | `email` | 发送注册验证码（存 Redis，10 分钟有效） |
-| POST | `/api/auth/register` | `username, email, password, code`（`nickname` 可选） | 邮箱验证码注册 |
-| POST | `/api/auth/login` | `email, password` | 登录，返回 `{ token, user }` |
-| POST | `/api/auth/password/reset-code` | `email` | 发送密码重置验证码 |
+| POST | `/api/auth/email-code` | `email` | 发送注册验证码（限流：5 次/分） |
+| POST | `/api/auth/register` | `username, email, password, code` | 邮箱验证码注册 |
+| POST | `/api/auth/login` | `email, password` | 登录返回 `{ token, user }`（限流：20 次/分） |
+| POST | `/api/auth/password/reset-code` | `email` | 发送密码重置验证码（限流：5 次/分） |
 | POST | `/api/auth/password/reset` | `email, code, new_password` | 重置密码 |
+| GET | `/api/user/profile` | - | 获取当前用户资料（需 JWT） |
+| PUT | `/api/user/profile` | `nickname` / `avatar` | 更新昵称 / 头像（需 JWT） |
 
-### 用户模块（需 JWT）
+### 房间、消息、状态与上传（需 JWT）
 
-| 方法 | 路径 | 参数 | 说明 |
-|---|---|---|---|
-| GET | `/api/user/profile` | - | 获取当前用户资料 |
-| PUT | `/api/user/profile` | `nickname` / `avatar`（至少一个） | 更新昵称 / 头像 |
-
-### 房间模块（需 JWT）
-
-| 方法 | 路径 | 参数 | 说明 |
-|---|---|---|---|
-| POST | `/api/rooms` | `name`（`description/type/avatar` 可选） | 创建房间（创建者自动成为 owner） |
-| GET | `/api/rooms` | - | 我的房间列表（含成员数） |
-| GET | `/api/rooms/:id` | - | 房间详情 |
-| POST | `/api/rooms/:id/join` | - | 加入房间 |
-| POST | `/api/rooms/:id/leave` | - | 退出房间（owner 不可退） |
-| GET | `/api/rooms/:id/members` | - | 成员列表（含用户信息与角色） |
-
-### 消息模块（需 JWT）
-
-| 方法 | 路径 | 参数 | 说明 |
-|---|---|---|---|
-| POST | `/api/messages` | `receiver_id` 或 `room_id`（二选一）、`content`、`type: text/image/file` | 发送消息（群聊校验成员身份） |
-| GET | `/api/messages` | `target_id` 或 `room_id`、`page`、`page_size` | 查询消息（私聊 / 群聊历史） |
-| GET | `/api/messages/unread-count` | - | 未读消息数 |
-| POST | `/api/messages/:id/read` | - | 标记已读（仅接收者本人） |
-
-### 在线状态 / 通知 / 上传（需 JWT）
-
-| 方法 | 路径 | 参数 | 说明 |
-|---|---|---|---|
-| GET | `/api/users/online` | - | 在线用户 ID 列表（Redis 实时） |
-| GET | `/api/users/:id/presence` | - | 指定用户在线状态 |
-| GET | `/api/notifications` | `page`、`page_size` | 我的通知列表 |
-| POST | `/api/notifications/:id/read` | - | 标记通知已读 |
-| POST | `/api/upload` | `file`（multipart） | 上传文件，返回 `{ url, name, size }` |
-
-### 认证方式（JWT）
-
-登录后拿到 `token`，后续请求带在请求头：
-
-```
-Authorization: Bearer <token>
-```
-
-WebSocket 连接无法自定义请求头（浏览器限制），改为 query 传参：
-
-```
-ws://localhost:8080/ws?token=<token>
-```
-
-### 接口调用示例（curl）
-
-```bash
-# 登录
-curl -X POST http://localhost:8080/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email":"you@example.com","password":"123456"}'
-
-# 带 token 获取资料
-curl http://localhost:8080/api/user/profile \
-  -H "Authorization: Bearer <token>"
-
-# 创建房间
-curl -X POST http://localhost:8080/api/rooms \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Go 学习群"}'
-
-# 发群聊消息
-curl -X POST http://localhost:8080/api/messages \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"room_id":1,"content":"大家好","type":"text"}'
-```
-
-## WebSocket 协议
-
-连接：`GET /ws?token=<JWT>`
-
-**客户端 → 服务端**：
-
-```json
-{ "type": "ping" }                          // 心跳（建议每 25s 一次）
-{ "type": "join", "room_id": 1 }            // 订阅群聊房间
-{ "type": "leave", "room_id": 1 }           // 取消订阅
-```
-
-**服务端 → 客户端**：
-
-```json
-{ "type": "message", "msg_type": "text", "id": 1, "sender_id": 2, "room_id": 1, "content": "hi", "created_at": "..." }
-{ "type": "presence", "user_id": 2, "status": "online" }
-{ "type": "notification", "title": "...", "content": "...", "is_read": false }
-{ "type": "pong" }
-```
-
-## 关键设计（学习点）
-
-1. **密码安全**：bcrypt 哈希存储（`golang.org/x/crypto/bcrypt`），数据库不存明文
-2. **验证码**：存 Redis 而非数据库——短时效数据天然过期（10 分钟 TTL），附错误次数限制（5 次作废防爆破）。键设计：`email:code:register:<email>`、`email:attempts:register:<email>`
-3. **JWT 认证**：签发后服务端无状态，Claims 带 `{UserID, Username, Role}`，有效期 24h（config 可配）
-4. **在线状态**：Redis `user:status:<id>` + TTL 5 分钟心跳续期，离线自动清除；多端登录最后一个连接断开才置离线
-5. **消息实时推送**：发送 → 落库 → WebSocket 广播；REST 历史与 WS 实时帧字段对齐（`msg_type`）
-6. **群聊权限**：发消息、查历史前校验"是房间成员"（service 层 `roomRepo.IsMember`）
-7. **上传安全**：扩展名白名单 + 重命名（时间戳+随机数）+ 按日期分目录，杜绝路径注入
-8. **前端零依赖**：原生 ES Modules + hash 路由 + 订阅发布式状态管理，同源部署免跨域
-
-## 测试
-
-```bash
-# 接口测试脚本（零依赖，仅需 curl；验证码可交互输入或用 REG_CODE_* 环境变量预设）
-./test_api.sh
-```
-
-前端接口文档（Apifox 导入用）：`chat-app.openapi.json`（OpenAPI 3.0，20 个接口 + 19 个数据模型）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST / GET | `/api/rooms` | 创建房间 / 我的房间列表 |
+| GET | `/api/rooms/:id` | 房间详情 |
+| POST | `/api/rooms/:id/join`、`/leave` | 加入 / 退出房间 |
+| GET | `/api/rooms/:id/members` | 房间成员列表 |
+| POST / GET | `/api/messages` | 发送消息（限流：60 次/分）/ 分页查询历史 |
+| GET | `/api/messages/unread-count` | 未读消息数 |
+| POST | `/api/messages/:id/read` | 标记已读 |
+| GET | `/api/messages/:id/download` | 鉴权下载附件（还原原始文件名） |
+| GET | `/api/users/online`、`/:id/presence` | 在线用户列表 / 单用户状态 |
+| GET / POST | `/api/notifications`、`/:id/read` | 通知列表 / 标记已读 |
+| POST | `/api/upload` | 上传文件，返回 `{ url, name, size, kind }` |
 
 ## 部署
 
-- **Docker**：`docker compose up -d --build`（多阶段构建，已配国内镜像源加速依赖下载）
-- **Nginx 反代**：参考 `deploy/nginx.conf`（WebSocket 需 `Upgrade/Connection` 升级头）
-- 详细说明见 `web/README.md`
-
-## 给新人的阅读建议
-
-1. 先读 `cmd/server/main.go`——看一个 Go Web 服务怎么"组装"起来的
-2. 再读 `internal/model/` 和 `internal/repository/`——理解数据从哪来
-3. 然后读 `internal/service/` 和 `internal/handler/`——理解业务规则在哪
-4. 接着读 `pkg/auth/` 和 `pkg/websocket/`——理解认证与实时通信
-5. 最后对照本文档的接口表，用 curl 或 Apifox 实际调一遍，走通注册 → 登录 → 建群 → 发消息 → 收实时消息的完整流程
-
----
-
-
+- **Docker Compose**：`docker compose up -d --build`（多阶段构建，配置文件通过卷挂载或环境变量注入，不将凭据打入镜像）
+- **Nginx 反代**：参考 [deploy/nginx.conf](deploy/nginx.conf)

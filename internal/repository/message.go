@@ -11,6 +11,9 @@ type MessageRepository interface {
 	// Create 保存一条新消息（发送消息时落库）
 	Create(msg *model.Message) error
 
+	// GetByID 按ID查询单条消息（附件下载时校验访问权限用）
+	GetByID(id uint) (*model.Message, error)
+
 	// GetMessages 分页查询消息列表：
 	// 传入roomID时查群聊消息；否则传入targetID时查双方私聊往来；两者都不传时查当前用户相关消息
 	GetMessages(userID uint, targetID *uint, roomID *uint, page, pageSize int) ([]model.Message, int64, error)
@@ -38,6 +41,15 @@ func NewMessageRepository(db *gorm.DB) MessageRepository {
 // Create 保存一条新消息（发送消息时落库）
 func (r *MessageRepositoryImpl) Create(msg *model.Message) error {
 	return r.db.Create(msg).Error
+}
+
+// GetByID 按ID查询单条消息；不存在时返回 gorm.ErrRecordNotFound
+func (r *MessageRepositoryImpl) GetByID(id uint) (*model.Message, error) {
+	var msg model.Message
+	if err := r.db.First(&msg, id).Error; err != nil {
+		return nil, err
+	}
+	return &msg, nil
 }
 
 // GetMessages 分页查询消息列表：

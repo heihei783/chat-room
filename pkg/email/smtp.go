@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,7 +32,7 @@ func NewSender(cfg Config) *Sender {
 
 // Send 发送一封邮件：to为收件人邮箱，subject为标题，body为正文
 func (s *Sender) Send(to, subject, body string) error {
-	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
+	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
 
 	// 1. 建立TCP连接；SSL模式下（465端口）直接进行TLS握手
 	var conn net.Conn

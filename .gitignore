@@ -1,1 +1,7 @@
 config/config.yaml
+config/config - *.yaml
+config/*.local.yaml
+uploads/
+*.exe
+*.out
+coverage.out

@@ -8,6 +8,7 @@
  * 约定：后端响应结构 { success, message, data }，HTTP 非 2xx 或 success=false 均视为失败。
  */
 import { ENV } from '../config/env.js';
+import { parseContentDispositionFilename } from '../utils/download.js';
 import * as storage from '../utils/storage.js';
 
 const TOKEN_KEY = 'token';
@@ -106,7 +107,46 @@ export const http = {
   /** 上传文件：multipart/form-data */
   upload: (path, file, options) => {
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('file', file, file.name);
     return request(path, { method: 'POST', formData, ...options });
+  },
+
+  /**
+   * 下载二进制文件（带 JWT 鉴权）。
+   * 与 get 的区别：不解析 JSON，直接返回 Blob 与响应头里的文件名。
+   * @returns {Promise<{blob: Blob, filename: string}>}
+   */
+  download: async (path, options = {}) => {
+    const headers = {};
+    const token = getToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    let res;
+    try {
+      res = await fetch(`${ENV.API_BASE}${path}`, { method: 'GET', headers, ...options });
+    } catch {
+      throw new Error('网络请求失败，请确认服务已启动');
+    }
+
+    if (res.status === 401) clearToken();
+
+    if (!res.ok) {
+      // 失败时后端返回 JSON（{ success:false, message }），尽量取出可展示的错误信息
+      let message = `下载失败（HTTP ${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data && data.message) message = data.message;
+      } catch {
+        /* 非 JSON 响应体忽略 */
+      }
+      const err = new Error(message);
+      err.status = res.status;
+      throw err;
+    }
+
+    return {
+      blob: await res.blob(),
+      filename: parseContentDispositionFilename(res.headers.get('Content-Disposition')),
+    };
   },
 };

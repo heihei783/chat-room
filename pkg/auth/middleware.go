@@ -24,9 +24,9 @@ func AuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		//移除“Bearer”前缀
-		if len(token) > 7 && strings.HasPrefix(token, "Bearer") {
-			token = token[7:]
+		// 移除 "Bearer " 前缀（不区分大小写兼容常见客户端）
+		if len(token) > 7 && strings.EqualFold(token[:7], "Bearer ") {
+			token = strings.TrimSpace(token[7:])
 		}
 
 		claims, err := ParseToken(token)
