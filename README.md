@@ -2,19 +2,9 @@
 
 一个基于 **Go (Gin + GORM + Redis + Gorilla WebSocket)** 构建的生产级实时聊天系统，支持私聊 / 群聊、文件/图片收发、邮箱验证码认证、实时在线状态、离线通知推送、分布式限流、跨实例 Pub/Sub 消息总线与 Prometheus 可观测性监控。
 
-## 架构设计
+## 界面预览
 
-```mermaid
-flowchart LR
-    Client["Web / WS Client"] -->|HTTP / WS| Nginx["Nginx Reverse Proxy"]
-    Nginx -->|/api/* & /ws| App1["chat-app 实例 A"]
-    Nginx -->|/api/* & /ws| App2["chat-app 实例 B"]
-    App1 <-->|Pub/Sub 跨实例广播 & ZSet 在线状态 & 限流| Redis[(Redis)]
-    App2 <-->|Pub/Sub 跨实例广播 & ZSet 在线状态 & 限流| Redis
-    App1 -->|GORM 持久化| MySQL[(MySQL)]
-    App2 -->|GORM 持久化| MySQL
-    Prometheus["Prometheus"] -->|GET /metrics| App1
-```
+![聊天界面预览](docs/images/chat-preview.png)
 
 ## 核心工程与技术亮点
 
